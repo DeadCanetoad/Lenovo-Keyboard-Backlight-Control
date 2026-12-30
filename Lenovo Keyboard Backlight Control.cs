@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -306,7 +307,15 @@ internal sealed class LenovoKeyboard
         {
             if (!File.Exists(path))
                 throw new FileNotFoundException($"Required file not found: {path}", path);
-            CheckSignature(path, requireSigned);
+        }
+
+        // Check every DLL up front: the add-in also pulls in others from this folder,
+        // including native ones that never reach AssemblyResolve.
+        foreach (string path in Directory.GetFiles(folder, "*.dll"))
+        {
+            bool mustBeLenovo = Path.GetFileName(path).Equals(AddinDll, StringComparison.OrdinalIgnoreCase)
+                || Path.GetFileName(path).Equals(ContractDll, StringComparison.OrdinalIgnoreCase);
+            CheckSignature(path, mustBeLenovo, requireSigned);
         }
 
         // Resolve the add-ins' own dependencies from the same folder.
@@ -419,42 +428,154 @@ internal sealed class LenovoKeyboard
     // ---- DLL trust check ---------------------------------------------
 
     /// <summary>
-    /// ProgramData is writable by more users than Program Files, so check that the DLL
-    /// carries a valid Lenovo Authenticode signature. Warns by default; throws if requireSigned.
+    /// ProgramData can be writable by more users than Program Files, so check that the DLL is
+    /// unmodified and has a trusted signature. The two DLLs we call must be signed by Lenovo;
+    /// their dependencies come from various publishers (e.g. Newtonsoft.Json), so any trusted
+    /// signer is accepted there. Warns by default; throws if requireSigned.
     /// </summary>
-    private static void CheckSignature(string path, bool requireSigned)
+    private static void CheckSignature(string path, bool mustBeLenovo, bool requireSigned)
     {
-        string? problem = null;
-        try
-        {
-#pragma warning disable SYSLIB0057
-            using var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(path));
-#pragma warning restore SYSLIB0057
-            using var chain = new X509Chain();
-            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-
-            if (!chain.Build(cert))
-                problem = "signature certificate chain is not trusted";
-            else if (!cert.Subject.Contains("Lenovo", StringComparison.OrdinalIgnoreCase))
-                problem = $"signed by '{cert.Subject}', not Lenovo";
-        }
-        catch (CryptographicException)
-        {
-            problem = "file is not Authenticode-signed";
-        }
-
+        string? problem = FindSignatureProblem(path, mustBeLenovo);
         if (problem == null) return;
 
         string message = $"{Path.GetFileName(path)}: {problem}.";
         if (requireSigned)
             throw new SecurityException(message);
 
-        KeyboardBacklight.Log($"WARNING: {message} (use --require-signed to refuse unsigned DLLs)");
+        KeyboardBacklight.Log($"WARNING: {message} (use --require-signed to refuse such DLLs)");
+    }
+
+    private static string? FindSignatureProblem(string path, bool mustBeLenovo)
+    {
+        int status = Authenticode.Verify(path);
+        if (status != 0)
+            return $"signature is not valid (0x{status:X8}: {Marshal.GetPInvokeErrorMessage(status)})";
+
+        if (!mustBeLenovo) return null;
+
+        // The signature is now known to be good; this only reads who made it.
+        string? organization;
+        try
+        {
+#pragma warning disable SYSLIB0057
+            using var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(path));
+#pragma warning restore SYSLIB0057
+            organization = cert.SubjectName.EnumerateRelativeDistinguishedNames()
+                .Where(rdn => !rdn.HasMultipleElements && rdn.GetSingleElementType().Value == "2.5.4.10") // O=
+                .Select(rdn => rdn.GetSingleElementValue())
+                .FirstOrDefault();
+        }
+        catch (CryptographicException ex)
+        {
+            return $"could not read the signer: {ex.Message}";
+        }
+
+        // Regional Lenovo entities sign as e.g. "Lenovo (Beijing) Limited".
+        bool isLenovo = organization != null
+            && (organization.Equals("Lenovo", StringComparison.OrdinalIgnoreCase)
+                || organization.StartsWith("Lenovo ", StringComparison.OrdinalIgnoreCase));
+
+        return isLenovo ? null : $"signed by '{organization ?? "(unknown)"}', not Lenovo";
+    }
+}
+
+/// <summary>
+/// Windows' own Authenticode check. Unlike reading the certificate, this verifies the file hash,
+/// and honours the signing timestamp so signatures outlive the certificate's expiry date.
+/// </summary>
+internal static class Authenticode
+{
+    private const uint UiNone = 2;
+    private const uint RevokeNone = 0;
+    private const uint ChoiceFile = 1;
+    private const uint StateActionVerify = 1;
+    private const uint StateActionClose = 2;
+    private const uint RevocationCheckNone = 0x10;
+    private const uint CacheOnlyUrlRetrieval = 0x1000;
+
+    /// <summary>Returns 0 if the embedded signature is valid and trusted, otherwise an HRESULT.</summary>
+    public static int Verify(string path)
+    {
+        var action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE"); // WINTRUST_ACTION_GENERIC_VERIFY_V2
+        var file = new FileInfoNative
+        {
+            Size = (uint)Marshal.SizeOf<FileInfoNative>(),
+            FilePath = Path.GetFullPath(path),
+        };
+
+        IntPtr filePtr = Marshal.AllocHGlobal(Marshal.SizeOf<FileInfoNative>());
+        try
+        {
+            Marshal.StructureToPtr(file, filePtr, false);
+            try
+            {
+                var data = new TrustData
+                {
+                    Size = (uint)Marshal.SizeOf<TrustData>(),
+                    UiChoice = UiNone,
+                    RevocationChecks = RevokeNone,
+                    UnionChoice = ChoiceFile,
+                    File = filePtr,
+                    StateAction = StateActionVerify,
+                    ProviderFlags = RevocationCheckNone | CacheOnlyUrlRetrieval,
+                };
+
+                int status = WinVerifyTrust(new IntPtr(-1), ref action, ref data);
+
+                data.StateAction = StateActionClose;
+                WinVerifyTrust(new IntPtr(-1), ref action, ref data);
+                return status;
+            }
+            finally
+            {
+                Marshal.DestroyStructure<FileInfoNative>(filePtr);
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(filePtr);
+        }
+    }
+
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int WinVerifyTrust(IntPtr hwnd, ref Guid actionId, ref TrustData data);
+
+    // WINTRUST_FILE_INFO
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct FileInfoNative
+    {
+        public uint Size;
+        [MarshalAs(UnmanagedType.LPWStr)] public string FilePath;
+        public IntPtr FileHandle;
+        public IntPtr KnownSubject;
+    }
+
+    // WINTRUST_DATA
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TrustData
+    {
+        public uint Size;
+        public IntPtr PolicyCallbackData;
+        public IntPtr SipClientData;
+        public uint UiChoice;
+        public uint RevocationChecks;
+        public uint UnionChoice;
+        public IntPtr File;
+        public uint StateAction;
+        public IntPtr StateData;
+        public IntPtr UrlReference;
+        public uint ProviderFlags;
+        public uint UiContext;
+        public IntPtr SignatureSettings;
     }
 }
 
 internal sealed class Options
 {
+    private const int MinInterval = 5;
+    private const int MaxInterval = 86400; // one day
+
     public string Level { get; private set; } = "Level_1";
     public bool Watch { get; private set; }
     public bool ListOnly { get; private set; }
@@ -466,12 +587,13 @@ internal sealed class Options
     public const string Usage = """
         Usage: KeyboardBacklight [options]
 
-          --level <name>      Backlight level to set (default: Level_1). Try Off, Level_1, Level_2.
+          --level <name>      Backlight level to set (default: Level_1). Try Off, Auto, Level_1, Level_2.
           --watch             Stay running; re-apply after resume/unlock and when something resets it.
-          --interval <sec>    Poll interval in watch mode (default: 30, minimum: 5).
+          --interval <sec>    Poll interval in watch mode (default: 30, range: 5-86400).
           --list              Print current keyboard settings and exit.
           --addin-dir <path>  Use a specific add-in folder instead of auto-detecting the newest.
-          --require-signed    Refuse to load DLLs without a valid Lenovo signature.
+          --require-signed    Refuse to run unless every add-in DLL has a valid signature and
+                              the main two are signed by Lenovo (default: warn only).
           -h, --help          Show this help.
         """;
 
@@ -495,8 +617,8 @@ internal sealed class Options
                     o.RequireSigned = true;
                     break;
                 case "--interval":
-                    if (!int.TryParse(Next(args, ref i, "--interval"), out int sec) || sec < 5)
-                        throw new ArgumentException("--interval must be an integer of at least 5.");
+                    if (!int.TryParse(Next(args, ref i, "--interval"), out int sec) || sec is < MinInterval or > MaxInterval)
+                        throw new ArgumentException($"--interval must be a whole number from {MinInterval} to {MaxInterval}.");
                     o.IntervalSeconds = sec;
                     break;
                 case "--addin-dir":
