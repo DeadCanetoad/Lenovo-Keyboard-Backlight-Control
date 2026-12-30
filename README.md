@@ -35,7 +35,7 @@ KeyboardBacklight --list             Print the current keyboard settings
 | Option | Description |
 |--------|-------------|
 | `--level <name>` | Level to set (default: `Level_1`) |
-| `--watch` | Stay running; re-apply after resume/unlock and whenever the level changes |
+| `--watch` | Stay running; re-apply after wake/unlock and whenever the level changes |
 | `--interval <sec>` | How often watch mode checks the level (default: 30, range: 5-86400) |
 | `--list` | Print the current keyboard settings and exit |
 | `--addin-dir <path>` | Use a specific add-in folder instead of the newest one found |
@@ -51,6 +51,7 @@ KeyboardBacklight --list             Print the current keyboard settings
 
 ### Watch mode
 
+- It checks the level when the PC resumes, the display turns on or you unlock, and at every interval.
 - It overrides manual changes: if you change the backlight with the keyboard shortcut or Vantage, the chosen level is put back at the next check.
 - It runs in a console window, which has to stay open. Press Ctrl+C to stop it.
 

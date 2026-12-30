@@ -15,7 +15,7 @@ namespace KeyboardBacklight;
 /// Usage:
 ///   KeyboardBacklight                     set Level_1 once and verify
 ///   KeyboardBacklight --level Level_2     set a different level
-///   KeyboardBacklight --watch             stay resident; re-apply after resume/unlock and every 30s
+///   KeyboardBacklight --watch             stay resident; re-apply after wake/unlock and every 30s
 ///   KeyboardBacklight --list              just print the current keyboard settings
 ///
 /// Exit codes: 0 = OK, 1 = error, 2 = bad arguments, 3 = set, but read-back did not match.
@@ -139,6 +139,13 @@ internal static class KeyboardBacklight
             }
         };
 
+        // Modern Standby laptops may never report a resume, but the display always comes back on.
+        using var display = DisplayWatcher.Start(() =>
+        {
+            Log("Display turned on.");
+            wake.Release();
+        });
+
         SystemEvents.PowerModeChanged += onPower;
         SystemEvents.SessionSwitch += onSession;
 
@@ -161,7 +168,7 @@ internal static class KeyboardBacklight
 
                 if (signalled)
                 {
-                    // Give the embedded controller a moment to settle after resume/unlock,
+                    // Give the embedded controller a moment to settle after wake/unlock,
                     // then swallow any extra signals that piled up.
                     if (cts.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(3)))
                         break;
@@ -571,6 +578,87 @@ internal static class Authenticode
     }
 }
 
+/// <summary>Calls back when the display goes from off to on. Needs no window or message loop.</summary>
+internal sealed class DisplayWatcher : IDisposable
+{
+    private const uint DeviceNotifyCallback = 2;
+    private const uint PowerSettingChange = 0x8013; // PBT_POWERSETTINGCHANGE
+    private const int DisplayOff = 0;
+    private const int DisplayOn = 1; // 2 = dimmed
+
+    private readonly Action _onTurnedOn;
+    private readonly NotifyCallback _callback; // field keeps the delegate alive for native code
+    private IntPtr _handle;
+    private bool _wasOff;
+
+    private DisplayWatcher(Action onTurnedOn)
+    {
+        _onTurnedOn = onTurnedOn;
+        _callback = OnNotify;
+    }
+
+    /// <summary>Starts watching. If Windows refuses, logs a warning; the other triggers still work.</summary>
+    public static DisplayWatcher Start(Action onTurnedOn)
+    {
+        var watcher = new DisplayWatcher(onTurnedOn);
+        var setting = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47"); // GUID_CONSOLE_DISPLAY_STATE
+        var subscription = new SubscribeParameters { Callback = watcher._callback };
+
+        uint error = PowerSettingRegisterNotification(
+            ref setting, DeviceNotifyCallback, ref subscription, out watcher._handle);
+        if (error != 0)
+            KeyboardBacklight.Log($"WARNING: cannot detect the display turning on (error {error}).");
+
+        return watcher;
+    }
+
+    public void Dispose()
+    {
+        if (_handle == IntPtr.Zero) return;
+        PowerSettingUnregisterNotification(_handle);
+        _handle = IntPtr.Zero;
+    }
+
+    // Windows also calls this once on registration, with the current state.
+    private uint OnNotify(IntPtr context, uint type, IntPtr setting)
+    {
+        if (type != PowerSettingChange || setting == IntPtr.Zero) return 0;
+
+        // POWERBROADCAST_SETTING: GUID (16 bytes), DWORD length, then the DWORD state.
+        int state = Marshal.ReadInt32(setting, 20);
+        if (state == DisplayOff)
+        {
+            _wasOff = true;
+        }
+        else if (state == DisplayOn && _wasOff)
+        {
+            _wasOff = false;
+            _onTurnedOn();
+        }
+        return 0;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate uint NotifyCallback(IntPtr context, uint type, IntPtr setting);
+
+    // DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SubscribeParameters
+    {
+        public NotifyCallback Callback;
+        public IntPtr Context;
+    }
+
+    [DllImport("powrprof.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint PowerSettingRegisterNotification(
+        ref Guid setting, uint flags, ref SubscribeParameters recipient, out IntPtr handle);
+
+    [DllImport("powrprof.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint PowerSettingUnregisterNotification(IntPtr handle);
+}
+
 internal sealed class Options
 {
     private const int MinInterval = 5;
@@ -588,7 +676,7 @@ internal sealed class Options
         Usage: KeyboardBacklight [options]
 
           --level <name>      Backlight level to set (default: Level_1). Try Off, Auto, Level_1, Level_2.
-          --watch             Stay running; re-apply after resume/unlock and when something resets it.
+          --watch             Stay running; re-apply after wake/unlock and when something resets it.
           --interval <sec>    Poll interval in watch mode (default: 30, range: 5-86400).
           --list              Print current keyboard settings and exit.
           --addin-dir <path>  Use a specific add-in folder instead of auto-detecting the newest.
